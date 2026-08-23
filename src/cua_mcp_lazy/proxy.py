@@ -564,20 +564,27 @@ def _compare_tool_schemas(canonical: dict[str, Any], candidate: dict[str, Any]) 
         if extra:
             issues.append(f"extra tools: {', '.join(extra)}")
     for name in sorted(set(canonical) & set(candidate)):
-        if canonical[name] != candidate[name]:
+        if _normalize_schema(canonical[name]) != _normalize_schema(candidate[name]):
             issues.append(f"input schema differs for {name}")
     return issues
 
 
 def _normalize_schema(value: Any) -> Any:
+    return _normalize_schema_value(value, parent_key=None)
+
+
+def _normalize_schema_value(value: Any, parent_key: str | None) -> Any:
     if isinstance(value, dict):
         return {
-            key: _normalize_schema(item)
+            key: _normalize_schema_value(item, parent_key=key)
             for key, item in value.items()
             if key not in {"description", "title", "$comment"}
         }
     if isinstance(value, list):
-        return [_normalize_schema(item) for item in value]
+        normalized = [_normalize_schema_value(item, parent_key=None) for item in value]
+        if parent_key in {"allOf", "anyOf", "enum", "oneOf", "required", "type"}:
+            return sorted(normalized, key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":")))
+        return normalized
     return value
 
 

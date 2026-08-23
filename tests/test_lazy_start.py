@@ -10,7 +10,7 @@ import pytest
 
 from cua_mcp_lazy.config import AppConfig, HostConfig, Settings
 from cua_mcp_lazy import proxy as proxy_module
-from cua_mcp_lazy.proxy import LazyMcpProxy
+from cua_mcp_lazy.proxy import LazyMcpProxy, _compare_tool_schemas
 
 
 FAKE_SERVER = Path(__file__).with_name("fake_mcp_server.py")
@@ -273,6 +273,25 @@ async def test_failed_post_update_discovery_does_not_reactivate_old_schema(tmp_p
         assert proxy.hosts[0].stale_after_update is True
     finally:
         await stop(proxy)
+
+
+def test_schema_comparison_ignores_order_of_set_like_keywords() -> None:
+    first = {
+        "calculator": {
+            "type": "object",
+            "required": ["alpha", "beta"],
+            "properties": {"mode": {"enum": ["one", "two"]}},
+        }
+    }
+    second = {
+        "calculator": {
+            "type": "object",
+            "required": ["beta", "alpha"],
+            "properties": {"mode": {"enum": ["two", "one"]}},
+        }
+    }
+
+    assert _compare_tool_schemas(first, second) == []
 
 
 @pytest.mark.asyncio
