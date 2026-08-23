@@ -6,8 +6,8 @@ import datetime as dt
 import json
 import os
 import signal
-from typing import Any
 from pathlib import Path
+from typing import Any, Sequence
 
 
 class ProcessManager:
@@ -106,3 +106,33 @@ class ProcessManager:
             return
         encoded = json.dumps(message, separators=(",", ":"), sort_keys=True, default=str)
         self.log(f"traffic {direction}: {encoded}")
+
+
+async def run_command(
+    command: Sequence[str],
+    timeout: float,
+    log_path: Path,
+) -> tuple[int, bytes, bytes]:
+    """Run a bounded maintenance command and capture its output."""
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=(os.name == "posix"),
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            if os.name == "posix" and process.pid:
+                os.killpg(process.pid, signal.SIGTERM)
+            else:
+                process.terminate()
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(process.wait(), timeout=5)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"maintenance command timed out after {timeout:g}s: {command!r}\n")
+        raise TimeoutError(f"command timed out after {timeout:g}s")
+    return process.returncode or 0, stdout, stderr

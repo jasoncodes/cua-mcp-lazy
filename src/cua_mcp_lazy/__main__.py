@@ -2,34 +2,22 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import os
 import sys
+from pathlib import Path
 
-from .cache import WrapperCache
-from .process import ProcessManager
+from .config import ConfigError, load_config
 from .proxy import LazyMcpProxy
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cua-mcp-lazy",
-        description="Lazy-loading MCP proxy that starts Cua Driver on demand.",
+        description="Lazy-loading multi-host MCP proxy for Cua Driver.",
     )
     parser.add_argument(
-        "--idle-timeout",
-        type=float,
-        default=60.0,
-        help="Seconds to keep the wrapped MCP process alive after live activity.",
-    )
-    parser.add_argument(
-        "--debug-traffic",
-        action="store_true",
-        help="Log JSON-RPC traffic directions to the per-command log file.",
-    )
-    parser.add_argument(
-        "command",
-        nargs=argparse.REMAINDER,
-        help="Wrapped MCP command and arguments.",
+        "--config",
+        type=Path,
+        help="TOML configuration path; defaults to ~/.config/cua-mcp-lazy/config.toml.",
     )
     return parser
 
@@ -37,18 +25,12 @@ def build_parser() -> argparse.ArgumentParser:
 async def amain(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if not args.command:
-        parser.error("wrapped MCP command is required")
+    try:
+        config = load_config(args.config)
+    except ConfigError as exc:
+        parser.error(str(exc))
 
-    cache = WrapperCache.for_command(args.command)
-    debug_traffic = args.debug_traffic or os.environ.get("CUA_MCP_LAZY_DEBUG_TRAFFIC") in {"1", "true", "yes", "on"}
-    process = ProcessManager(
-        args.command,
-        cache.log_path,
-        idle_timeout=args.idle_timeout,
-        debug_traffic=debug_traffic,
-    )
-    proxy = LazyMcpProxy(cache, process)
+    proxy = LazyMcpProxy.from_config(config)
     await proxy.run(sys.stdin.buffer, sys.stdout.buffer)
     return 0
 

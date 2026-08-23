@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import fcntl
 import json
-import os
 import shlex
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -21,8 +20,9 @@ CACHEABLE_METHODS = {
 }
 
 
-def command_hash(command: list[str]) -> str:
-    encoded = "\0".join(command).encode("utf-8", errors="surrogateescape")
+def command_hash(command: list[str], host_alias: str | None = None) -> str:
+    identity = [host_alias, *command] if host_alias is not None else command
+    encoded = "\0".join(identity).encode("utf-8", errors="surrogateescape")
     return hashlib.sha256(encoded).hexdigest()[:24]
 
 
@@ -34,19 +34,24 @@ class WrapperCache:
     data: dict[str, Any]
 
     @classmethod
-    def for_command(cls, command: list[str], base_dir: Path | None = None) -> "WrapperCache":
-        base = base_dir or Path(os.environ.get("CUA_MCP_LAZY_CACHE_DIR", "~/.cache/cua-mcp-lazy")).expanduser()
+    def for_command(
+        cls,
+        command: list[str],
+        base_dir: Path | None = None,
+        host_alias: str | None = None,
+    ) -> "WrapperCache":
+        base = base_dir or Path("~/.cache/cua-mcp-lazy").expanduser()
         base.mkdir(parents=True, exist_ok=True)
-        key = command_hash(command)
+        key = command_hash(command, host_alias=host_alias)
         path = base / f"{key}.json"
         log_path = base / f"{key}.log"
-        data = cls._load_data(path, command)
+        data = cls._load_data(path, command, host_alias=host_alias)
         return cls(command=command, path=path, log_path=log_path, data=data)
 
     @classmethod
-    def _load_data(cls, path: Path, command: list[str]) -> dict[str, Any]:
+    def _load_data(cls, path: Path, command: list[str], host_alias: str | None = None) -> dict[str, Any]:
         data: dict[str, Any] = {
-            "version": 1,
+            "version": 2 if host_alias is not None else 1,
             "command": command,
             "command_display": shlex.join(command),
             "responses": {},
