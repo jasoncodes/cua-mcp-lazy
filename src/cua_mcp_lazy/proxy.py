@@ -388,7 +388,7 @@ class LazyMcpProxy:
                     "online": online,
                     "schema_compatible": host.schema_compatible,
                     "schema_issue": host.schema_issue,
-                "update_available": host.update_available,
+                    "update_available": host.update_available,
                     "error": host.last_error,
                 }
             )
@@ -433,6 +433,10 @@ class LazyMcpProxy:
             host.schema_compatible = not issues
             host.schema_issue = "; ".join(issues) if issues else None
         signature = json.dumps(self._tools_list(), sort_keys=True, separators=(",", ":"))
+        if self._schema_issues:
+            issue_text = "; ".join(f"{key}: {value}" for key, value in sorted(self._schema_issues.items()))
+            canonical.schema_compatible = False
+            canonical.schema_issue = issue_text
         if self._schema_signature is not None and signature != self._schema_signature and self.client_initialized:
             self._notifications.append({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
         self._schema_signature = signature
