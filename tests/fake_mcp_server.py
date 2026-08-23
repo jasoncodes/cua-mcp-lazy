@@ -64,15 +64,27 @@ def main():
                 if variant == "different"
                 else {}
             )
-            result = {
-                "tools": [
-                    {
-                        "name": "calculator_smoke",
-                        "description": "fake smoke",
-                        "inputSchema": {"type": "object", "properties": properties},
-                    }
-                ]
-            }
+            tools = [
+                {
+                    "name": "calculator_smoke",
+                    "description": "fake smoke",
+                    "inputSchema": {"type": "object", "properties": properties},
+                }
+            ]
+            if os.environ.get("FAKE_MCP_PAGINATED_TOOLS"):
+                if message.get("params", {}).get("cursor") == "page2":
+                    tools = [
+                        {
+                            "name": "clipboard_smoke",
+                            "description": "fake clipboard smoke",
+                            "inputSchema": {"type": "object", "properties": {}},
+                        }
+                    ]
+                    result = {"tools": tools}
+                else:
+                    result = {"tools": tools, "nextCursor": "page2"}
+            else:
+                result = {"tools": tools}
         elif method in {"prompts/list", "resources/list", "resources/templates/list"} and os.environ.get(
             "FAKE_MCP_UNSUPPORTED_DISCOVERY"
         ):

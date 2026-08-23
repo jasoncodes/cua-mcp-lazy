@@ -73,6 +73,21 @@ async def test_cold_discovery_exposes_patched_tools_for_all_hosts(tmp_path) -> N
 
 
 @pytest.mark.asyncio
+async def test_paginated_tools_are_aggregated_into_one_proxy_page(tmp_path) -> None:
+    command = ["env", "FAKE_MCP_PAGINATED_TOOLS=1", sys.executable, str(FAKE_SERVER)]
+    proxy = make_proxy(tmp_path, [("test32", command, None)])
+    try:
+        response = await proxy.handle_client_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+
+        assert response is not None
+        names = [tool["name"] for tool in response["result"]["tools"]]
+        assert names == ["list_hosts", "check_host_update", "update_host", "calculator_smoke", "clipboard_smoke"]
+        assert "nextCursor" not in proxy.hosts[0].cache.data["responses"]["tools/list"]["result"]
+    finally:
+        await stop(proxy)
+
+
+@pytest.mark.asyncio
 async def test_live_call_routes_host_and_strips_host_argument(tmp_path) -> None:
     proxy = make_proxy(tmp_path)
     try:

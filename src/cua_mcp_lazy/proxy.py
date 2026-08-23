@@ -55,12 +55,15 @@ class HostRuntime:
             tools_list_succeeded = False
             discovery_error: str | None = None
             for method in DISCOVERY_METHODS:
-                request = {
-                    "jsonrpc": "2.0",
-                    "id": f"__cua_mcp_lazy_{self.config.alias}_{method}__",
-                    "method": method,
-                }
-                response = await self._send_and_wait(child, request, method)
+                if method == "tools/list":
+                    response = await self._discover_tools_list(child)
+                else:
+                    request = {
+                        "jsonrpc": "2.0",
+                        "id": f"__cua_mcp_lazy_{self.config.alias}_{method}__",
+                        "method": method,
+                    }
+                    response = await self._send_and_wait(child, request, method)
                 if response and "error" in response:
                     if method == "tools/list":
                         discovery_error = _response_error(response, "tools/list failed")
@@ -79,6 +82,58 @@ class HostRuntime:
             self.last_error = str(exc)
             self.process.log(f"host {self.config.alias} discovery error: {exc}")
             return False
+
+    async def _discover_tools_list(self, child: asyncio.subprocess.Process) -> JsonMessage | None:
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        pages: list[dict[str, Any]] = []
+
+        while True:
+            page = len(pages)
+            request_id = f"__cua_mcp_lazy_{self.config.alias}_tools_list_{page}__"
+            request: JsonMessage = {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "tools/list",
+            }
+            if cursor is not None:
+                request["params"] = {"cursor": cursor}
+            response = await self._send_and_wait(child, request)
+            if response is None or "error" in response:
+                if response is not None:
+                    self.cache.remember_response("tools/list", response)
+                return response
+
+            result = response.get("result")
+            if not isinstance(result, dict):
+                self.cache.remember_response("tools/list", response)
+                return response
+            pages.append(result)
+
+            next_cursor = result.get("nextCursor")
+            if next_cursor is None:
+                aggregated = _aggregate_tool_pages(pages)
+                self.cache.remember_result("tools/list", aggregated)
+                return {"jsonrpc": "2.0", "id": response.get("id"), "result": aggregated}
+            if not isinstance(next_cursor, str):
+                return self._tools_list_discovery_error(
+                    response.get("id"), "tools/list returned a non-string nextCursor"
+                )
+            if next_cursor in seen_cursors:
+                return self._tools_list_discovery_error(
+                    response.get("id"), "tools/list returned a repeating nextCursor"
+                )
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+
+    def _tools_list_discovery_error(self, request_id: Any, message: str) -> JsonMessage:
+        response: JsonMessage = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "error": {"code": -32603, "message": message},
+        }
+        self.cache.remember_response("tools/list", response)
+        return response
 
     async def call(self, message: JsonMessage, initialize_params: dict[str, Any]) -> JsonMessage | None:
         if self.child_initialized_pid is None or not self.process.process or self.process.process.returncode is not None:
@@ -552,6 +607,19 @@ def _tool_schema_map(result: Any) -> dict[str, Any]:
         for tool in result["tools"]
         if isinstance(tool, dict) and isinstance(tool.get("name"), str)
     }
+
+
+def _aggregate_tool_pages(pages: list[dict[str, Any]]) -> dict[str, Any]:
+    aggregated = copy.deepcopy(pages[0])
+    tools: list[Any] = []
+    for page in pages:
+        page_tools = page.get("tools")
+        if isinstance(page_tools, list):
+            tools.extend(copy.deepcopy(page_tools))
+    if any("tools" in page for page in pages):
+        aggregated["tools"] = tools
+    aggregated.pop("nextCursor", None)
+    return aggregated
 
 
 def _compare_tool_schemas(canonical: dict[str, Any], candidate: dict[str, Any]) -> list[str]:
