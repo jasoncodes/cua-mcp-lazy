@@ -52,6 +52,8 @@ class HostRuntime:
                 assert child.stdin is not None
                 await write_json_line_async(child.stdin, notify)
 
+            tools_list_succeeded = False
+            discovery_error: str | None = None
             for method in DISCOVERY_METHODS:
                 request = {
                     "jsonrpc": "2.0",
@@ -60,7 +62,14 @@ class HostRuntime:
                 }
                 response = await self._send_and_wait(child, request, method)
                 if response and "error" in response:
+                    if method == "tools/list":
+                        discovery_error = _response_error(response, "tools/list failed")
                     continue
+                if method == "tools/list" and response and "result" in response:
+                    tools_list_succeeded = True
+            if not tools_list_succeeded:
+                self.last_error = discovery_error or "tools/list did not return a result"
+                return False
             self.version = _server_version(self.cache.get_result("initialize"))
             self.last_error = None
             self.stale_after_update = False

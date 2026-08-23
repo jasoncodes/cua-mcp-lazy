@@ -52,6 +52,10 @@ def main():
                 "serverInfo": {"name": "fake-cua", "version": os.environ.get("FAKE_MCP_VERSION", "1.0")},
             }
         elif method == "tools/list":
+            tools_fail_file = os.environ.get("FAKE_MCP_TOOLS_FAIL_FILE")
+            if tools_fail_file and os.path.exists(tools_fail_file):
+                write_message({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32001, "message": "tools unavailable"}})
+                continue
             variant = os.environ.get("FAKE_MCP_SCHEMA_VARIANT", "default")
             properties = (
                 {"host": {"type": "string"}}

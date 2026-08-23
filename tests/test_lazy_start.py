@@ -33,6 +33,7 @@ def make_proxy(tmp_path: Path, hosts=None) -> LazyMcpProxy:
     os.environ.pop("FAKE_MCP_SCHEMA_VARIANT", None)
     os.environ.pop("FAKE_MCP_DELAY", None)
     os.environ.pop("FAKE_MCP_VERSION", None)
+    os.environ.pop("FAKE_MCP_TOOLS_FAIL_FILE", None)
     os.environ.pop("FAKE_UPDATE_FAIL", None)
     return LazyMcpProxy.from_config(make_config(tmp_path, hosts))
 
@@ -246,6 +247,30 @@ async def test_failed_update_preserves_cached_schema(tmp_path) -> None:
         assert response is not None
         assert response["result"]["isError"] is True
         assert proxy.hosts[0].cache.has_result("tools/list")
+    finally:
+        await stop(proxy)
+
+
+@pytest.mark.asyncio
+async def test_failed_post_update_discovery_does_not_reactivate_old_schema(tmp_path) -> None:
+    marker = tmp_path / "fail-tools-list"
+    command = ["env", f"FAKE_MCP_TOOLS_FAIL_FILE={marker}", sys.executable, str(FAKE_SERVER)]
+    update = ["env", f"FAKE_UPDATE_MARKER={marker}", sys.executable, str(FAKE_UPDATE)]
+    proxy = make_proxy(tmp_path, [("test32", command, update)])
+    try:
+        await initialize(proxy)
+        response = await proxy.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "update_host", "arguments": {"host": "test32"}},
+            }
+        )
+        assert response is not None
+        assert response["result"]["isError"] is True
+        assert proxy._canonical_runtime() is None
+        assert proxy.hosts[0].stale_after_update is True
     finally:
         await stop(proxy)
 

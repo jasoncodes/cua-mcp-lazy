@@ -6,6 +6,10 @@ import sys
 
 
 def main() -> int:
+    marker = os.environ.get("FAKE_UPDATE_MARKER")
+    if marker:
+        with open(marker, "a", encoding="utf-8"):
+            pass
     if "--apply" in sys.argv and os.environ.get("FAKE_UPDATE_FAIL"):
         print(os.environ.get("FAKE_UPDATE_ERROR", "fake update failed"), file=sys.stderr)
         return 7
