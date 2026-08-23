@@ -261,8 +261,13 @@ class LazyMcpProxy:
             return
         if self._discovery_task is None:
             self._discovery_task = asyncio.create_task(self._discover_all())
-        await self._discovery_task
-        self._recompute_compatibility()
+        task = self._discovery_task
+        try:
+            await task
+        finally:
+            self._recompute_compatibility()
+            if self._discovery_task is task and self._canonical_runtime() is None:
+                self._discovery_task = None
 
     async def _discover_all(self) -> None:
         semaphore = asyncio.Semaphore(DISCOVERY_CONCURRENCY)

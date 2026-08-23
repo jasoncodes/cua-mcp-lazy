@@ -215,6 +215,29 @@ async def test_cold_discovery_has_one_overall_deadline(tmp_path, monkeypatch) ->
 
 
 @pytest.mark.asyncio
+async def test_failed_cold_discovery_retries_on_next_schema_request(tmp_path) -> None:
+    marker = tmp_path / "fail-tools-list"
+    marker.write_text("fail\n", encoding="utf-8")
+    command = ["env", f"FAKE_MCP_TOOLS_FAIL_FILE={marker}", sys.executable, str(FAKE_SERVER)]
+    proxy = make_proxy(tmp_path, [("unavailable", command, None)])
+    try:
+        first = await proxy.handle_client_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert first is not None
+        assert [tool["name"] for tool in first["result"]["tools"]] == [
+            "list_hosts",
+            "check_host_update",
+            "update_host",
+        ]
+
+        marker.unlink()
+        second = await proxy.handle_client_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        assert second is not None
+        assert any(tool["name"] == "calculator_smoke" for tool in second["result"]["tools"])
+    finally:
+        await stop(proxy)
+
+
+@pytest.mark.asyncio
 async def test_update_check_and_apply_use_base_update_command(tmp_path) -> None:
     update = [sys.executable, str(FAKE_UPDATE)]
     proxy = make_proxy(tmp_path, [("test32", [sys.executable, str(FAKE_SERVER)], update)])
