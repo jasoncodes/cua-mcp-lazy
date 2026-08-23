@@ -1,12 +1,10 @@
 # cua-mcp-lazy
 
-`cua-mcp-lazy` is a lazy-loading MCP proxy for Cua Driver. It keeps memory and
-CPU usage to a minimum when the Cua Driver MCP server is not actively being
-used. It lets Codex discover cached Cua Driver tools without starting Cua
-Driver during startup, which can be slow, expensive, or unreliable when it is
-running against a remote host over SSH. The real Cua Driver MCP server is
-launched only for live, non-discovery tool calls, then stopped after an idle
-timeout.
+`cua-mcp-lazy` is a lazy-loading, multi-host MCP proxy for Cua Driver. It lets
+one MCP registration expose a compact Cua tool interface with a required
+`host` argument. Each configured host has its own process, cache, log, and
+update lifecycle. Cua Driver is launched only when discovery or a live call
+needs it, then stopped after an idle timeout.
 
 It was written to automate a Windows VM from Mac Codex, but it should work
 anywhere a Cua Driver MCP server works as long as Python is available.
@@ -36,19 +34,46 @@ uv tool install --force --editable /path/to/cua-mcp-lazy
 Restart Codex after installing or updating the wrapper so the configured MCP
 server command is relaunched with the new code.
 
-## Example Codex Config
+## Configuration
 
-Use dummy or local values in committed docs. Replace these on your own machine.
+The wrapper loads `~/.config/cua-mcp-lazy/config.toml` by default. Use
+`--config PATH` to select another file. Commands are explicit TOML argv arrays;
+there is no shell interpolation or arbitrary runtime host selection.
+
+If a host command ends with exactly `mcp`, its update command is derived by
+replacing that final argument with `update`. Otherwise, provide
+`update_command` explicitly. The update command is the base `cua-driver update`
+command; the wrapper adds `--json` for checks and `--apply --json` for updates.
+
+```toml
+[settings]
+idle_timeout = 60
+debug_traffic = false
+cache_dir = "~/.cache/cua-mcp-lazy"
+
+[hosts.test32]
+command = [
+  "ssh",
+  "example-windows-host",
+  "/c/Users/Example/AppData/Local/Programs/Cua/cua-driver/bin/cua-driver.exe",
+  "mcp",
+]
+
+[hosts.test64]
+command = [
+  "ssh",
+  "another-windows-host",
+  "/c/Users/Example/AppData/Local/Programs/Cua/cua-driver/bin/cua-driver.exe",
+  "mcp",
+]
+```
+
+Register the wrapper with Codex:
 
 ```toml
 [mcp_servers.cua-driver]
 command = "cua-mcp-lazy"
-args = [
-  "ssh",
-  "example-windows-host",
-  "/c/Users/Example/AppData/Local/Programs/Cua/cua-driver/bin/cua-driver.exe",
-  "mcp"
-]
+args = ["--config", "/Users/Example/.config/cua-mcp-lazy/config.toml"]
 startup_timeout_sec = 120
 enabled = true
 ```
@@ -56,28 +81,44 @@ enabled = true
 The direct Cua Driver MCP server entry should be replaced by the proxy entry so
 Codex does not open SSH directly.
 
+## MCP Interface
+
+The proxy adds a required `host` property to each Cua tool. The value is an
+enum of configured aliases, so the model cannot select an arbitrary hostname.
+
+It also exposes these wrapper-owned tools:
+
+- `list_hosts` reports configured aliases, detected driver versions, online
+  session state, schema compatibility, update availability, and errors.
+- `check_host_update(host)` checks for an update without installing it.
+- `update_host(host)` stops the selected child, applies the update, and
+  rediscovers the host. Calls for that host are rejected while it is updating.
+
+Cold discovery probes up to eight hosts concurrently with a 30-second overall
+deadline. The canonical schema is selected from the highest valid dotted-number
+driver version, with deterministic TOML-order tie-breaking. Schema wording may
+differ, but input schemas must be compatible; incompatibilities are reported by
+`list_hosts` and do not quarantine the host.
+
 ## Cache And Logs
 
-Cache files are keyed by a SHA-256 hash of the wrapped command:
+Each host cache is keyed by a SHA-256 hash of the NUL-joined host alias followed
+by its exact command arguments:
 
 ```text
-~/.cache/cua-mcp-lazy/<command-hash>.json
-~/.cache/cua-mcp-lazy/<command-hash>.log
+~/.cache/cua-mcp-lazy/<host-command-hash>.json
+~/.cache/cua-mcp-lazy/<host-command-hash>.log
 ```
 
-The wrapper serves successful cached responses for stable discovery methods
-such as `initialize`, `tools/list`, `prompts/list`, and `resources/list`.
+Raw per-host responses are cached for stable discovery methods such as
+`initialize`, `tools/list`, `prompts/list`, and `resources/list`. The aggregate
+host-aware schema is derived in memory and is not persisted separately. Existing
+single-host cache files are left untouched by the multi-host format.
 
-Traffic logging is off by default. To debug the wrapper boundary, enable it
-with either `--debug-traffic` before the wrapped command or the
-`CUA_MCP_LAZY_DEBUG_TRAFFIC=1` environment variable. Debug entries are appended
-to the same per-command log file with directions such as `client->wrapper`,
+Traffic logging is off by default. Set `debug_traffic = true` in `[settings]`
+to log JSON-RPC directions. Debug entries are appended to the host log with
+directions such as `client->wrapper`,
 `wrapper->child`, `child->wrapper`, and `wrapper->client`.
-
-```toml
-[mcp_servers.cua-driver.env]
-CUA_MCP_LAZY_DEBUG_TRAFFIC = "1"
-```
 
 ## Development
 

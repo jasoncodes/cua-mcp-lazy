@@ -1,232 +1,261 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
-from io import BytesIO
 from pathlib import Path
 
 import pytest
 
-from cua_mcp_lazy.cache import WrapperCache
-from cua_mcp_lazy.process import ProcessManager
+from cua_mcp_lazy.config import AppConfig, HostConfig, Settings
+from cua_mcp_lazy import proxy as proxy_module
 from cua_mcp_lazy.proxy import LazyMcpProxy
 
 
 FAKE_SERVER = Path(__file__).with_name("fake_mcp_server.py")
+FAKE_UPDATE = Path(__file__).with_name("fake_update_command.py")
 
 
-def make_proxy(tmp_path, marker: Path, idle_timeout: float = 60.0, debug_traffic: bool = False) -> LazyMcpProxy:
-    command = [sys.executable, str(FAKE_SERVER)]
-    cache = WrapperCache.for_command(command, tmp_path)
-    process = ProcessManager(command, cache.log_path, idle_timeout=idle_timeout, debug_traffic=debug_traffic)
-    os.environ["FAKE_MCP_MARKER"] = str(marker)
-    os.environ.pop("FAKE_MCP_INPUT_LOG", None)
+def make_config(tmp_path: Path, hosts: list[tuple[str, list[str], list[str] | None]] | None = None) -> AppConfig:
+    if hosts is None:
+        command = [sys.executable, str(FAKE_SERVER)]
+        hosts = [("test32", command, None), ("test64", command, None)]
+    return AppConfig(
+        path=tmp_path / "config.toml",
+        settings=Settings(cache_dir=tmp_path / "cache"),
+        hosts=[HostConfig(alias=alias, command=command, update_command=update) for alias, command, update in hosts],
+    )
+
+
+def make_proxy(tmp_path: Path, hosts=None) -> LazyMcpProxy:
     os.environ.pop("FAKE_MCP_UNSUPPORTED_DISCOVERY", None)
-    os.environ.pop("FAKE_MCP_JSON_LINES", None)
-    os.environ.pop("FAKE_MCP_LARGE_TOOL_RESPONSE", None)
-    return LazyMcpProxy(cache, process)
+    os.environ.pop("FAKE_MCP_SCHEMA_VARIANT", None)
+    os.environ.pop("FAKE_MCP_DELAY", None)
+    os.environ.pop("FAKE_MCP_VERSION", None)
+    os.environ.pop("FAKE_UPDATE_FAIL", None)
+    return LazyMcpProxy.from_config(make_config(tmp_path, hosts))
 
 
-@pytest.mark.asyncio
-async def test_cached_discovery_does_not_spawn_child(tmp_path) -> None:
-    marker = tmp_path / "started.txt"
-    proxy = make_proxy(tmp_path, marker)
-    proxy.cache.remember_result("tools/list", {"tools": [{"name": "cached"}]})
-
-    response = await proxy.handle_client_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-
-    assert response == {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "cached"}]}}
-    assert not marker.exists()
-
-
-@pytest.mark.asyncio
-async def test_live_tool_call_starts_child_and_proxies_response(tmp_path) -> None:
-    marker = tmp_path / "started.txt"
-    proxy = make_proxy(tmp_path, marker)
-    await proxy.handle_client_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-
+async def initialize(proxy: LazyMcpProxy) -> dict:
     response = await proxy.handle_client_message(
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "calculator_smoke"}}
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test"}},
+        }
     )
-
-    assert response == {
-        "jsonrpc": "2.0",
-        "id": 2,
-        "result": {"content": [{"type": "text", "text": "3"}]},
-    }
-    assert marker.read_text(encoding="utf-8") == "started\n"
-    assert proxy.cache.has_result("tools/list")
-    await proxy.process.stop()
-
-
-@pytest.mark.asyncio
-async def test_live_tool_call_accepts_large_json_line_response(tmp_path) -> None:
-    marker = tmp_path / "started.txt"
-    proxy = make_proxy(tmp_path, marker)
-    os.environ["FAKE_MCP_JSON_LINES"] = "1"
-    os.environ["FAKE_MCP_LARGE_TOOL_RESPONSE"] = "1"
-    await proxy.handle_client_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-
-    response = await proxy.handle_client_message(
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "large_response"}}
-    )
-
     assert response is not None
-    assert len(response["result"]["content"][0]["text"]) == 100_000
-    await proxy.process.stop()
+    return response
+
+
+async def stop(proxy: LazyMcpProxy) -> None:
+    await asyncio.gather(*(host.stop() for host in proxy.hosts))
 
 
 @pytest.mark.asyncio
-async def test_cold_cache_discovery_starts_child_and_writes_cache(tmp_path) -> None:
-    marker = tmp_path / "started.txt"
-    proxy = make_proxy(tmp_path, marker)
+async def test_cold_discovery_exposes_patched_tools_for_all_hosts(tmp_path) -> None:
+    proxy = make_proxy(tmp_path)
+    try:
+        response = await initialize(proxy)
+        tools = await proxy.handle_client_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 
-    response = await proxy.handle_client_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-
-    assert response is not None
-    assert response["result"]["serverInfo"]["name"] == "fake-cua"
-    assert marker.exists()
-    assert proxy.cache.has_result("initialize")
-    await proxy.process.stop()
-
-
-@pytest.mark.asyncio
-async def test_wrapped_command_failure_returns_mcp_error(tmp_path) -> None:
-    cache = WrapperCache.for_command(["/definitely/not/a/real/command"], tmp_path)
-    process = ProcessManager(cache.command, cache.log_path, idle_timeout=60)
-    proxy = LazyMcpProxy(cache, process)
-
-    response = await proxy.handle_client_message({"jsonrpc": "2.0", "id": 1, "method": "tools/call"})
-
-    assert response is not None
-    assert response["id"] == 1
-    assert response["error"]["code"] == -32000
-    assert "Wrapped MCP command failed" in response["error"]["message"]
+        assert response["result"]["capabilities"]["tools"]["listChanged"] is True
+        assert "list_hosts" in response["result"]["instructions"]
+        assert tools is not None
+        calculator = next(tool for tool in tools["result"]["tools"] if tool["name"] == "calculator_smoke")
+        assert calculator["inputSchema"]["required"] == ["host"]
+        assert calculator["inputSchema"]["properties"]["host"]["enum"] == ["test32", "test64"]
+    finally:
+        await stop(proxy)
 
 
 @pytest.mark.asyncio
-async def test_idle_shutdown_terminates_child(tmp_path) -> None:
-    marker = tmp_path / "started.txt"
-    proxy = make_proxy(tmp_path, marker, idle_timeout=0.1)
-    await proxy.handle_client_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-
-    assert proxy.process.process is not None
-    pid = proxy.process.process.pid
-    await asyncio.sleep(0.5)
-
-    assert proxy.process.process.returncode is not None
-    assert pid
-
-
-@pytest.mark.asyncio
-async def test_live_call_after_idle_reinitializes_new_child(tmp_path) -> None:
-    marker = tmp_path / "started.txt"
-    proxy = make_proxy(tmp_path, marker, idle_timeout=0.1)
-    await proxy.handle_client_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-    await proxy.handle_client_message({"jsonrpc": "2.0", "method": "notifications/initialized"})
-    await proxy.handle_client_message(
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "calculator_smoke"}}
-    )
-    first_pid = proxy.process.process.pid
-    await asyncio.sleep(0.5)
-
-    response = await proxy.handle_client_message(
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "calculator_smoke"}}
-    )
-
-    assert response is not None
-    assert response["result"]["content"][0]["text"] == "3"
-    assert proxy.process.process.pid != first_pid
-    assert marker.read_text(encoding="utf-8").count("started") == 2
-    await proxy.process.stop()
+async def test_live_call_routes_host_and_strips_host_argument(tmp_path) -> None:
+    proxy = make_proxy(tmp_path)
+    try:
+        await initialize(proxy)
+        response = await proxy.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "calculator_smoke", "arguments": {"host": "test64"}},
+            }
+        )
+        assert response == {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "3"}]}}
+    finally:
+        await stop(proxy)
 
 
 @pytest.mark.asyncio
-async def test_child_process_receives_json_lines_not_content_length(tmp_path) -> None:
-    marker = tmp_path / "started.txt"
-    input_log = tmp_path / "child-input.log"
-    proxy = make_proxy(tmp_path, marker)
-    os.environ["FAKE_MCP_INPUT_LOG"] = str(input_log)
-
-    await proxy.handle_client_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-
-    first_line = input_log.read_bytes().splitlines()[0]
-    assert first_line.startswith(b'{"jsonrpc"')
-    assert b"Content-Length" not in first_line
-    await proxy.process.stop()
-
-
-@pytest.mark.asyncio
-async def test_client_response_without_method_is_not_sent_to_child(tmp_path) -> None:
-    marker = tmp_path / "started.txt"
-    proxy = make_proxy(tmp_path, marker)
-
-    response = await proxy.handle_client_message({"jsonrpc": "2.0", "id": 99, "result": {}})
-
-    assert response is None
-    assert not marker.exists()
+async def test_missing_or_unknown_host_is_rejected(tmp_path) -> None:
+    proxy = make_proxy(tmp_path)
+    try:
+        await initialize(proxy)
+        for alias, message in [(None, "host is required"), ("missing", "unknown host")]:
+            response = await proxy.handle_client_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "calculator_smoke", "arguments": ({"host": alias} if alias else {})},
+                }
+            )
+            assert response is not None
+            assert response["result"]["isError"] is True
+            assert message in response["result"]["content"][0]["text"]
+    finally:
+        await stop(proxy)
 
 
 @pytest.mark.asyncio
-async def test_cacheable_error_response_is_reused_without_respawning(tmp_path) -> None:
-    marker = tmp_path / "started.txt"
-    proxy = make_proxy(tmp_path, marker)
-    os.environ["FAKE_MCP_UNSUPPORTED_DISCOVERY"] = "1"
-
-    first = await proxy.handle_client_message({"jsonrpc": "2.0", "id": 1, "method": "prompts/list"})
-    await proxy.process.stop()
-    second = await proxy.handle_client_message({"jsonrpc": "2.0", "id": 2, "method": "prompts/list"})
-
-    assert first is not None
-    assert first["error"]["code"] == -32601
-    assert second is not None
-    assert second["id"] == 2
-    assert second["error"]["code"] == -32601
-    assert marker.read_text(encoding="utf-8").count("started") == 1
-
-
-@pytest.mark.asyncio
-async def test_traffic_debug_logging_is_off_by_default(tmp_path) -> None:
-    marker = tmp_path / "started.txt"
-    proxy = make_proxy(tmp_path, marker)
-
-    await proxy.handle_client_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-    await proxy.process.stop()
-
-    assert "traffic " not in proxy.cache.log_path.read_text(encoding="utf-8")
+async def test_list_hosts_reports_online_state_and_version(tmp_path) -> None:
+    proxy = make_proxy(tmp_path)
+    try:
+        await initialize(proxy)
+        response = await proxy.handle_client_message(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_hosts", "arguments": {}}}
+        )
+        assert response is not None
+        hosts = response["result"]["structuredContent"]["hosts"]
+        assert {host["host"] for host in hosts} == {"test32", "test64"}
+        assert all(host["online"] for host in hosts)
+        assert all(host["version"] == "1.0" for host in hosts)
+    finally:
+        await stop(proxy)
 
 
 @pytest.mark.asyncio
-async def test_traffic_debug_logging_records_proxy_boundaries(tmp_path) -> None:
-    marker = tmp_path / "started.txt"
-    proxy = make_proxy(tmp_path, marker, debug_traffic=True)
-
-    await proxy.handle_client_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-    response = await proxy.handle_client_message(
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "calculator_smoke"}}
-    )
-    await proxy.process.stop()
-
-    assert response is not None
-    log = proxy.cache.log_path.read_text(encoding="utf-8")
-    assert 'traffic wrapper->child: {"id":1,"jsonrpc":"2.0","method":"initialize"' in log
-    assert 'traffic child->wrapper: {"id":1,"jsonrpc":"2.0","result"' in log
-    assert 'traffic wrapper->child: {"id":"__cua_mcp_lazy_tools/list__"' in log
-    assert 'traffic wrapper->child: {"id":2,"jsonrpc":"2.0","method":"tools/call"' in log
-    assert 'traffic child->wrapper: {"id":2,"jsonrpc":"2.0","result"' in log
+async def test_version_selects_canonical_and_incompatibility_is_reported(tmp_path) -> None:
+    first = ["env", "FAKE_MCP_VERSION=1.2", "FAKE_MCP_SCHEMA_VARIANT=default", sys.executable, str(FAKE_SERVER)]
+    second = ["env", "FAKE_MCP_VERSION=1.10", "FAKE_MCP_SCHEMA_VARIANT=different", sys.executable, str(FAKE_SERVER)]
+    proxy = make_proxy(tmp_path, [("old", first, None), ("new", second, None)])
+    try:
+        await initialize(proxy)
+        tools = await proxy.handle_client_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        assert tools is not None
+        calculator = next(tool for tool in tools["result"]["tools"] if tool["name"] == "calculator_smoke")
+        assert "expression" in calculator["inputSchema"]["properties"]
+        hosts = await proxy.handle_client_message(
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_hosts", "arguments": {}}}
+        )
+        rows = hosts["result"]["structuredContent"]["hosts"]
+        old = next(row for row in rows if row["host"] == "old")
+        assert old["schema_compatible"] is False
+        assert "input schema differs" in old["schema_issue"]
+    finally:
+        await stop(proxy)
 
 
 @pytest.mark.asyncio
-async def test_run_writes_json_lines_to_client(tmp_path) -> None:
-    marker = tmp_path / "started.txt"
-    proxy = make_proxy(tmp_path, marker)
-    proxy.cache.remember_result("initialize", {"serverInfo": {"name": "cached"}, "capabilities": {}})
-    stdin = BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n')
-    stdout = BytesIO()
+async def test_schema_change_queues_tools_changed_notification(tmp_path) -> None:
+    first = ["env", "FAKE_MCP_VERSION=1.0", sys.executable, str(FAKE_SERVER)]
+    proxy = make_proxy(tmp_path, [("old", first, None)])
+    try:
+        await initialize(proxy)
+        proxy._take_notifications()
+        raw_tools = proxy.hosts[0].cache.data["responses"]["tools/list"]["result"]["tools"]
+        raw_tools[0]["inputSchema"]["properties"] = {"expression": {"type": "string"}}
+        proxy.hosts[0].cache.data["responses"]["initialize"]["result"]["serverInfo"]["version"] = "2.0"
+        proxy._recompute_compatibility()
+        assert any(item["method"] == "notifications/tools/list_changed" for item in proxy._take_notifications())
+    finally:
+        await stop(proxy)
 
-    await proxy.run(stdin, stdout)
 
-    assert stdout.getvalue() == (
-        b'{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"cached"},"capabilities":{}}}\n'
-    )
+@pytest.mark.asyncio
+async def test_host_input_collision_is_reported_and_tool_is_not_overwritten(tmp_path) -> None:
+    command = ["env", "FAKE_MCP_SCHEMA_VARIANT=collision", sys.executable, str(FAKE_SERVER)]
+    proxy = make_proxy(tmp_path, [("test32", command, None)])
+    try:
+        tools = await proxy.handle_client_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert tools is not None
+        assert all(tool["name"] != "calculator_smoke" for tool in tools["result"]["tools"])
+        hosts = await proxy.handle_client_message(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_hosts", "arguments": {}}}
+        )
+        assert hosts is not None
+        assert "reserved input property 'host'" in proxy._schema_issues["tool:calculator_smoke"]
+    finally:
+        await stop(proxy)
+
+
+@pytest.mark.asyncio
+async def test_cold_discovery_has_one_overall_deadline(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(proxy_module, "DISCOVERY_TIMEOUT", 0.05)
+    command = ["env", "FAKE_MCP_DELAY=0.2", sys.executable, str(FAKE_SERVER)]
+    proxy = make_proxy(tmp_path, [("one", command, None), ("two", command, None)])
+    started = asyncio.get_running_loop().time()
+    try:
+        tools = await proxy.handle_client_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        elapsed = asyncio.get_running_loop().time() - started
+        assert tools is not None
+        assert elapsed < 0.15
+        assert [tool["name"] for tool in tools["result"]["tools"]] == ["list_hosts", "check_host_update", "update_host"]
+    finally:
+        await stop(proxy)
+
+
+@pytest.mark.asyncio
+async def test_update_check_and_apply_use_base_update_command(tmp_path) -> None:
+    update = [sys.executable, str(FAKE_UPDATE)]
+    proxy = make_proxy(tmp_path, [("test32", [sys.executable, str(FAKE_SERVER)], update)])
+    try:
+        await initialize(proxy)
+        checked = await proxy.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "check_host_update", "arguments": {"host": "test32"}},
+            }
+        )
+        assert checked is not None
+        assert checked["result"]["structuredContent"]["update_available"] is True
+
+        applied = await proxy.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "update_host", "arguments": {"host": "test32"}},
+            }
+        )
+        assert applied is not None
+        assert applied["result"]["structuredContent"]["update_available"] is False
+    finally:
+        await stop(proxy)
+
+
+@pytest.mark.asyncio
+async def test_failed_update_preserves_cached_schema(tmp_path) -> None:
+    update = ["env", "FAKE_UPDATE_FAIL=1", sys.executable, str(FAKE_UPDATE)]
+    proxy = make_proxy(tmp_path, [("test32", [sys.executable, str(FAKE_SERVER)], update)])
+    try:
+        await initialize(proxy)
+        response = await proxy.handle_client_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "update_host", "arguments": {"host": "test32"}},
+            }
+        )
+        assert response is not None
+        assert response["result"]["isError"] is True
+        assert proxy.hosts[0].cache.has_result("tools/list")
+    finally:
+        await stop(proxy)
+
+
+@pytest.mark.asyncio
+async def test_no_usable_host_exposes_diagnostics_only(tmp_path) -> None:
+    command = ["/definitely/not/a/real/command"]
+    proxy = make_proxy(tmp_path, [("unavailable", command, None)])
+    tools = await proxy.handle_client_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+
+    assert tools is not None
+    assert [tool["name"] for tool in tools["result"]["tools"]] == ["list_hosts", "check_host_update", "update_host"]
+    await stop(proxy)

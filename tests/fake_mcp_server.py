@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 
 
 def read_message():
@@ -48,10 +49,26 @@ def main():
             result = {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "fake-cua", "version": "1.0"},
+                "serverInfo": {"name": "fake-cua", "version": os.environ.get("FAKE_MCP_VERSION", "1.0")},
             }
         elif method == "tools/list":
-            result = {"tools": [{"name": "calculator_smoke", "description": "fake smoke", "inputSchema": {}}]}
+            variant = os.environ.get("FAKE_MCP_SCHEMA_VARIANT", "default")
+            properties = (
+                {"host": {"type": "string"}}
+                if variant == "collision"
+                else {"expression": {"type": "string"}}
+                if variant == "different"
+                else {}
+            )
+            result = {
+                "tools": [
+                    {
+                        "name": "calculator_smoke",
+                        "description": "fake smoke",
+                        "inputSchema": {"type": "object", "properties": properties},
+                    }
+                ]
+            }
         elif method in {"prompts/list", "resources/list", "resources/templates/list"} and os.environ.get(
             "FAKE_MCP_UNSUPPORTED_DISCOVERY"
         ):
@@ -69,6 +86,9 @@ def main():
         else:
             write_message({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "not found"}})
             continue
+        delay = float(os.environ.get("FAKE_MCP_DELAY", "0"))
+        if delay:
+            time.sleep(delay)
         write_message({"jsonrpc": "2.0", "id": request_id, "result": result})
 
 
