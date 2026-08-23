@@ -133,6 +133,7 @@ class LazyMcpProxy:
         self._schema_signature: str | None = None
         self._canonical_alias: str | None = None
         self._schema_issues: dict[str, str] = {}
+        self._cleanup_tasks: set[asyncio.Task[None]] = set()
 
     @classmethod
     def from_config(cls, config: AppConfig) -> "LazyMcpProxy":
@@ -167,6 +168,9 @@ class LazyMcpProxy:
                     self._log_traffic("wrapper->client", notification)
                     await asyncio.to_thread(write_json_line, stdout, notification)
         finally:
+            cleanup_tasks = list(self._cleanup_tasks)
+            if cleanup_tasks:
+                await asyncio.gather(*cleanup_tasks, return_exceptions=True)
             await asyncio.gather(*(host.stop() for host in self.hosts))
 
     async def handle_client_message(self, message: JsonMessage) -> JsonMessage | None:
@@ -214,7 +218,7 @@ class LazyMcpProxy:
                     await asyncio.wait_for(host.discover(self.initialize_params), timeout=DISCOVERY_TIMEOUT)
                 except asyncio.TimeoutError:
                     host.last_error = f"discovery timed out after {DISCOVERY_TIMEOUT:g}s"
-                    await host.stop()
+                    self._schedule_stop(host)
 
         tasks = [asyncio.create_task(probe(host)) for host in self.hosts]
         try:
@@ -227,7 +231,7 @@ class LazyMcpProxy:
             for host in self.hosts:
                 if host.process.process and host.process.process.returncode is None:
                     host.last_error = f"discovery timed out after {DISCOVERY_TIMEOUT:g}s"
-                    await host.stop()
+                    self._schedule_stop(host)
 
     async def _handle_tool_call(self, message: JsonMessage) -> JsonMessage | None:
         request_id = message.get("id")
@@ -312,7 +316,7 @@ class LazyMcpProxy:
             return result
         except asyncio.TimeoutError:
             host.last_error = f"discovery timed out after {DISCOVERY_TIMEOUT:g}s"
-            await host.stop()
+            self._schedule_stop(host)
             return False
 
     async def _run_maintenance(self, host: HostRuntime, apply: bool) -> dict[str, Any]:
@@ -461,6 +465,16 @@ class LazyMcpProxy:
     def _take_notifications(self) -> list[JsonMessage]:
         notifications, self._notifications = self._notifications, []
         return notifications
+
+    def _schedule_stop(self, host: HostRuntime) -> None:
+        task = asyncio.create_task(host.stop())
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_finished)
+
+    def _cleanup_finished(self, task: asyncio.Task[None]) -> None:
+        self._cleanup_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
 
     def _log(self, message: str) -> None:
         for host in self.hosts:

@@ -26,6 +26,7 @@ class ProcessManager:
         self.stream_limit = stream_limit
         self.process: asyncio.subprocess.Process | None = None
         self._idle_task: asyncio.Task[None] | None = None
+        self._stop_lock = asyncio.Lock()
 
     async def ensure_started(self) -> asyncio.subprocess.Process:
         if self.process and self.process.returncode is None:
@@ -50,15 +51,16 @@ class ProcessManager:
         self._idle_task = asyncio.create_task(self._idle_shutdown())
 
     async def stop(self) -> None:
-        current_task = asyncio.current_task()
-        if self._idle_task and self._idle_task is not current_task:
-            self._idle_task.cancel()
-            self._idle_task = None
-        proc = self.process
-        if not proc or proc.returncode is not None:
-            return
-        self.log("stopping wrapped MCP command")
-        await self._terminate_process(proc)
+        async with self._stop_lock:
+            current_task = asyncio.current_task()
+            if self._idle_task and self._idle_task is not current_task:
+                self._idle_task.cancel()
+                self._idle_task = None
+            proc = self.process
+            if not proc or proc.returncode is not None:
+                return
+            self.log("stopping wrapped MCP command")
+            await self._terminate_process(proc)
 
     async def _idle_shutdown(self) -> None:
         try:
@@ -68,7 +70,7 @@ class ProcessManager:
             return
 
     async def _terminate_process(self, proc: asyncio.subprocess.Process) -> None:
-        with contextlib.suppress(ProcessLookupError):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             if os.name == "posix" and proc.pid:
                 os.killpg(proc.pid, signal.SIGTERM)
             else:
@@ -80,7 +82,7 @@ class ProcessManager:
         except asyncio.TimeoutError:
             self.log("wrapped MCP command did not exit; killing")
 
-        with contextlib.suppress(ProcessLookupError):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             if os.name == "posix" and proc.pid:
                 os.killpg(proc.pid, signal.SIGKILL)
             else:
