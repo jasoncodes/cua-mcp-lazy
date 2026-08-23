@@ -14,21 +14,24 @@ anywhere a Cua Driver MCP server works as long as Python is available.
 Install the wrapper from your local checkout with `uv tool install`:
 
 ```bash
-uv tool install /path/to/cua-mcp-lazy
+cd /path/to/cua-mcp-lazy
+uv tool install .
 ```
 
 To update an existing local install after pulling or editing this checkout, force
 the tool install again:
 
 ```bash
-uv tool install --force /path/to/cua-mcp-lazy
+cd /path/to/cua-mcp-lazy
+uv tool install --force .
 ```
 
 For development, use an editable install so changes in the checkout are reflected
 without reinstalling:
 
 ```bash
-uv tool install --force --editable /path/to/cua-mcp-lazy
+cd /path/to/cua-mcp-lazy
+uv tool install --force --editable .
 ```
 
 Restart Codex after installing or updating the wrapper so the configured MCP
