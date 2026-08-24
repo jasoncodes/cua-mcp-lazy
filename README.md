@@ -91,8 +91,9 @@ enum of configured aliases, so the model cannot select an arbitrary hostname.
 
 It also exposes these wrapper-owned tools:
 
-- `list_hosts` reports configured aliases, detected driver versions, online
-  session state, schema compatibility, update availability, and errors.
+- `list_hosts` reports configured aliases, detected driver versions, active
+  session state, schema compatibility, update availability, and errors. An
+  `active: false` host can still be used; its session starts on demand.
 - `check_host_update(host)` checks for an update without installing it.
 - `update_host(host)` stops the selected child, applies the update, and
   rediscovers the host. Calls for that host are rejected while it is updating.

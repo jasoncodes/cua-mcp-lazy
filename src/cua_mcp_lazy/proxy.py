@@ -420,7 +420,8 @@ class LazyMcpProxy:
         wrapper_instructions = (
             "This proxy exposes multiple statically configured Cua Driver hosts. "
             "Every Cua tool call requires a host alias from the host enum. "
-            "Call list_hosts to inspect versions, online state, schema compatibility, and errors."
+            "Call list_hosts to inspect versions, active session state, schema compatibility, and errors. "
+            "A host with active=false can still be used; its session starts on demand."
         )
         result["instructions"] = f"{instructions}\n\n{wrapper_instructions}" if instructions else wrapper_instructions
         return self._response(request_id, result)
@@ -453,12 +454,12 @@ class LazyMcpProxy:
     def _list_hosts_result(self) -> dict[str, Any]:
         rows = []
         for host in self.hosts:
-            online = bool(host.process.process and host.process.process.returncode is None)
+            active = bool(host.process.process and host.process.process.returncode is None)
             rows.append(
                 {
                     "host": host.config.alias,
                     "version": host.version,
-                    "online": online,
+                    "active": active,
                     "schema_compatible": host.schema_compatible,
                     "schema_issue": host.schema_issue,
                     "update_available": host.update_available,
@@ -562,7 +563,10 @@ class LazyMcpProxy:
     def _list_hosts_definition() -> dict[str, Any]:
         return {
             "name": "list_hosts",
-            "description": "List configured Cua hosts, versions, session state, schema compatibility, and errors.",
+            "description": (
+                "List configured Cua hosts, versions, active session state, schema compatibility, and errors. "
+                "A host with active=false can still be used; its session starts on demand."
+            ),
             "inputSchema": {"type": "object", "additionalProperties": False},
         }
 

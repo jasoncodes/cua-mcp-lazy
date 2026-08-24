@@ -127,7 +127,7 @@ async def test_missing_or_unknown_host_is_rejected(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_list_hosts_reports_online_state_and_version(tmp_path) -> None:
+async def test_list_hosts_reports_active_state_and_version(tmp_path) -> None:
     proxy = make_proxy(tmp_path)
     try:
         await initialize(proxy)
@@ -137,7 +137,7 @@ async def test_list_hosts_reports_online_state_and_version(tmp_path) -> None:
         assert response is not None
         hosts = response["result"]["structuredContent"]["hosts"]
         assert {host["host"] for host in hosts} == {"test32", "test64"}
-        assert all(host["online"] for host in hosts)
+        assert all(host["active"] for host in hosts)
         assert all(host["version"] == "1.0" for host in hosts)
     finally:
         await stop(proxy)
